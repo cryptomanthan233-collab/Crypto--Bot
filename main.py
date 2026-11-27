@@ -12,7 +12,8 @@ import numpy as np
 sys.stdout.reconfigure(line_buffering=True)
 
 # --- APNI DETAILS YAHAN SET KAREIN ---
-TELEGRAM_TOKEN = "8928396323:AAGjxXIYlHjGCS_MDmao2xmUUY59XJq6Xt0"
+TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
+
 CHAT_ID = "1648384033"
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 
