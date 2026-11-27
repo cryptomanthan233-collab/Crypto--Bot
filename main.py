@@ -45,7 +45,7 @@ STATE = {
     "chat_id": ENV_CHAT_ID if ENV_CHAT_ID else None,
     "auto_trade": False,        # Safe default: OFF until /auto_on
     "risk_pct": 1.5,            # Risk % per trade
-    "leverage": 5,              # Safe default leverage
+    "leverage": 10,             # Default 10x leverage
     "rr_ratio": 2.0,            # 1:2 Risk-to-Reward TP
     "max_open_trades": 2,       # Max 1 per symbol, max 2 total
     "max_daily_loss_pct": 4.0,  # Daily Kill-Switch
@@ -59,7 +59,7 @@ STATE_LOCK = threading.Lock()
 
 
 # ==========================================
-# 2. RENDER HEALTH-CHECK WEB SERVER
+# 2. RENDER HEALTH-CHECK WEB SERVER (UPTIMEROBOT READY)
 # ==========================================
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -67,6 +67,11 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/plain")
         self.end_headers()
         self.wfile.write(b"Crypto Sniper Auto-Bot is Live!")
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.end_headers()
 
     def log_message(self, format, *args):
         return
@@ -684,7 +689,7 @@ def handle_command(chat_id, text):
             f"/auto_off - Auto-Trading BAND karein (sirf signals)\n"
             f"/positions - Open trades dekhein\n"
             f"/risk 1.5 - Risk % badlein\n"
-            f"/leverage 5 - Leverage badlein\n"
+            f"/leverage 10 - Leverage badlein\n"
             f"/scan - Abhi manual M5 scan karein\n"
             f"/closeall - Emergency: Saari trades band karein\n"
             f"/ai sawal - Gemini AI se kuch poochein",
@@ -777,7 +782,7 @@ def handle_command(chat_id, text):
             else:
                 send_telegram("Safety ke liye leverage 1x se 20x ke beech rakhein.", chat_id)
         except ValueError:
-            send_telegram("Sahi format bhejein, jaise: /leverage 5", chat_id)
+            send_telegram("Sahi format bhejein, jaise: /leverage 10", chat_id)
 
     elif cmd == "/scan":
         send_telegram("BTCUSD aur XRPUSD ka live M5 scan chal raha hai...", chat_id)
@@ -828,6 +833,7 @@ if __name__ == "__main__":
     threading.Thread(target=scanner_loop, daemon=True).start()
     threading.Thread(target=trade_monitor_loop, daemon=True).start()
     telegram_polling_loop()
+
 
 
 
