@@ -229,18 +229,29 @@ class DeltaClient:
             return res.get("result")
         return None
 
-    def get_balance(self):
+    def get_wallet_balances(self):
+        """Returns (available_balance, total_wallet_balance, asset_symbol)"""
         res = self._request("GET", "/v2/wallet/balances", auth=True)
         if not res.get("success"):
-            return None, res.get("error", res)
+            return None, None, res.get("error", res)
         balances = res.get("result", [])
+
+        def _extract(item):
+            avail = float(item.get("available_balance") or 0)
+            pos_m = float(item.get("position_margin") or 0)
+            ord_m = float(item.get("order_margin") or 0)
+            raw_bal = item.get("balance")
+            total = float(raw_bal) if raw_bal is not None else (avail + pos_m + ord_m)
+            total = max(total, avail + pos_m + ord_m)
+            return avail, total, item.get("asset_symbol", "USD")
+
         for asset in ("USD", "USDT"):
             for item in balances:
                 if item.get("asset_symbol") == asset:
-                    return float(item.get("available_balance", 0)), asset
+                    return _extract(item)
         if balances:
-            return float(balances[0].get("available_balance", 0)), balances[0].get("asset_symbol", "USD")
-        return 0.0, "USD"
+            return _extract(balances[0])
+        return 0.0, 0.0, "USD"
 
     def get_open_positions(self):
         res = self._request("GET", "/v2/positions/margined", auth=True)
@@ -482,16 +493,16 @@ def execute_sniper_trade(signal):
     contract_value = float(product.get("contract_value", 0.001))
     tick_size = float(product.get("tick_size", 0.5))
 
-    balance, asset = delta.get_balance()
-    if balance is None or balance <= 0:
+    avail_bal, total_bal, asset = delta.get_wallet_balances()
+    if total_bal is None or total_bal <= 0:
         return f"Balance fetch fail ya zero hai: {asset}"
 
-    # Track daily start balance for Kill-Switch
+    # Track daily start TOTAL balance for Kill-Switch
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     with STATE_LOCK:
         if STATE["current_utc_day"] != today or STATE["day_start_balance"] is None:
             STATE["current_utc_day"] = today
-            STATE["day_start_balance"] = balance
+            STATE["day_start_balance"] = total_bal
             STATE["kill_switch_hit"] = False
 
     ticker = delta.get_ticker(symbol)
@@ -501,16 +512,16 @@ def execute_sniper_trade(signal):
     if sl_dist <= 0:
         return "Invalid SL distance."
 
-    risk_usd = balance * (STATE["risk_pct"] / 100.0)
+    risk_usd = total_bal * (STATE["risk_pct"] / 100.0)
     coin_qty = risk_usd / sl_dist
     raw_contracts = int(math.floor(coin_qty / contract_value))
 
-    # Margin safety cap (max 80% of available balance * leverage)
-    max_contracts = int(math.floor(((balance * 0.80) * STATE["leverage"]) / (live_price * contract_value)))
+    # Margin safety cap based on AVAILABLE free margin
+    max_contracts = int(math.floor(((avail_bal * 0.80) * STATE["leverage"]) / (live_price * contract_value)))
     contracts = max(1, min(raw_contracts, max_contracts)) if max_contracts >= 1 else 0
 
     if contracts < 1:
-        return f"Balance (${balance:.2f}) is trade ke liye kam hai."
+        return f"Free margin (${avail_bal:.2f}) is trade ke liye kam hai."
 
     sl_str = round_to_tick(signal["sl"], tick_size)
     tp_str = round_to_tick(signal["tp"], tick_size)
@@ -647,19 +658,24 @@ def trade_monitor_loop():
                                 else:
                                     print(f"BE move failed for {symbol}: {info}", flush=True)
 
-                    # 2. Check Daily Max Loss Kill-Switch
-                    if STATE["day_start_balance"] and not STATE["kill_switch_hit"]:
-                        bal, _ = delta.get_balance()
-                        if bal is not None:
-                            unrealized = sum(float(p.get("unrealized_pnl", 0)) for p in positions)
-                            equity = bal + unrealized
+                    # 2. Check Daily Max Loss Kill-Switch using TOTAL balance + Unrealized PnL
+                    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                    _, total_bal, _ = delta.get_wallet_balances()
+                    if total_bal is not None and total_bal > 0:
+                        if STATE["current_utc_day"] != today or STATE["day_start_balance"] is None:
+                            STATE["current_utc_day"] = today
+                            STATE["day_start_balance"] = total_bal
+                            STATE["kill_switch_hit"] = False
+                        elif not STATE["kill_switch_hit"]:
+                            unrealized = sum(float(p.get("unrealized_pnl") or 0) for p in positions)
+                            equity = total_bal + unrealized
                             drawdown_pct = ((STATE["day_start_balance"] - equity) / STATE["day_start_balance"]) * 100.0
                             if drawdown_pct >= STATE["max_daily_loss_pct"]:
                                 STATE["kill_switch_hit"] = True
                                 STATE["auto_trade"] = False
                                 send_telegram(
                                     f"<b>DAILY KILL-SWITCH TRIGGERED!</b>\n"
-                                    f"Aaj ka loss {drawdown_pct:.2f}% ho gaya hai (Limit: {STATE['max_daily_loss_pct']}%).\n"
+                                    f"Aaj ka asli loss {drawdown_pct:.2f}% ho gaya hai (Limit: {STATE['max_daily_loss_pct']}%).\n"
                                     f"Auto-Trade band kar diya gaya hai. Emergency close ke liye /closeall bhejein."
                                 )
         except Exception as e:
@@ -698,8 +714,8 @@ def handle_command(chat_id, text):
 
     elif cmd == "/balance":
         proxy_ip = delta.check_proxy_ip()
-        bal, info = delta.get_balance()
-        if bal is None:
+        avail, total, info = delta.get_wallet_balances()
+        if total is None:
             send_telegram(
                 f"<b>Delta Connection Error</b>\n"
                 f"Proxy IP: <code>{proxy_ip}</code>\n"
@@ -709,12 +725,13 @@ def handle_command(chat_id, text):
             )
         else:
             if STATE["day_start_balance"] is None:
-                STATE["day_start_balance"] = bal
+                STATE["day_start_balance"] = total
             send_telegram(
                 f"<b>Delta Connection Verified!</b>\n"
                 f"Mode: <b>{DELTA_MODE.upper()}</b>\n"
                 f"Proxy IP: <code>{proxy_ip}</code>\n"
-                f"Available Balance: <b>${bal:,.2f} {info}</b>",
+                f"Total Balance: <b>${total:,.2f} {info}</b>\n"
+                f"Available Margin: <b>${avail:,.2f} {info}</b>",
                 chat_id,
             )
 
@@ -833,6 +850,7 @@ if __name__ == "__main__":
     threading.Thread(target=scanner_loop, daemon=True).start()
     threading.Thread(target=trade_monitor_loop, daemon=True).start()
     telegram_polling_loop()
+
 
 
 
