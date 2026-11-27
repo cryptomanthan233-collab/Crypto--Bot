@@ -1,529 +1,834 @@
 import os
-import sys
-import json
 import time
+import hmac
+import json
+import math
+import hashlib
 import threading
+import urllib.parse
+from decimal import Decimal, ROUND_HALF_UP
 from datetime import datetime, timezone
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import requests
-import pandas as pd
-import numpy as np
 
-sys.stdout.reconfigure(line_buffering=True)
-
-# --- APNI DETAILS YAHAN SET KAREIN ---
+# ==========================================
+# 1. ENVIRONMENT & DEFAULT CONFIGURATION
+# ==========================================
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
-
-CHAT_ID = "1648384033"
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+DELTA_API_KEY = os.environ.get("DELTA_API_KEY", "").strip()
+DELTA_API_SECRET = os.environ.get("DELTA_API_SECRET", "").strip()
+DELTA_MODE = os.environ.get("DELTA_MODE", "demo").strip().lower()
+DELTA_BASE_URL_OVERRIDE = os.environ.get("DELTA_BASE_URL", "").strip()
+PROXY_URL = os.environ.get("PROXY_URL", "").strip()
+ENV_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+PORT = int(os.environ.get("PORT", "10000"))
 
-SYMBOLS = ["BTCUSDT", "XRPUSDT"]
-ACCOUNT_BALANCE = 600.0
-RISK_PERCENT = 1.5
-COOLDOWN_SECONDS = 1500  # Har pair par 25 min cooldown
-# ------------------------------------
+if DELTA_BASE_URL_OVERRIDE:
+    DELTA_BASE_URL = DELTA_BASE_URL_OVERRIDE.rstrip("/")
+elif DELTA_MODE == "demo":
+    # Delta Exchange India Demo (demo.delta.exchange)
+    DELTA_BASE_URL = "https://cdn-ind.testnet.deltaex.org"
+elif DELTA_MODE == "global_demo":
+    DELTA_BASE_URL = "https://testnet-api.delta.exchange"
+elif DELTA_MODE in ("live", "india"):
+    DELTA_BASE_URL = "https://api.india.delta.exchange"
+else:
+    DELTA_BASE_URL = "https://cdn-ind.testnet.deltaex.org"
 
-last_alert_candles = {}
-last_signal_times = {}
-last_update_id = None
-active_trades = {}
+SYMBOLS = ["BTCUSD", "XRPUSD"]
+SCAN_INTERVAL_SEC = 60          # Check for new closed M5 candle every 60s
+MONITOR_INTERVAL_SEC = 20       # Check 1:1 Breakeven & Kill-Switch every 20s
+
+# Runtime State (Control via Telegram)
+STATE = {
+    "chat_id": ENV_CHAT_ID if ENV_CHAT_ID else None,
+    "auto_trade": False,        # Safe default: OFF until /auto_on
+    "risk_pct": 1.5,            # Risk % per trade
+    "leverage": 5,              # Safe default leverage
+    "rr_ratio": 2.0,            # 1:2 Risk-to-Reward TP
+    "max_open_trades": 2,       # Max 1 per symbol, max 2 total
+    "max_daily_loss_pct": 4.0,  # Daily Kill-Switch
+    "day_start_balance": None,
+    "current_utc_day": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+    "kill_switch_hit": False,
+    "last_candle_ts": {},       # Prevent duplicate signals on same M5 candle
+    "active_trades": {},        # symbol -> {entry, sl, tp, side, size, product_id, tick_size, be_moved}
+}
+STATE_LOCK = threading.Lock()
 
 
-class DummyHandler(BaseHTTPRequestHandler):
+# ==========================================
+# 2. RENDER HEALTH-CHECK WEB SERVER
+# ==========================================
+class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
         self.end_headers()
-        self.wfile.write(b"Next-Level M5 BTC & XRP Sniper Bot is Running!")
-    def do_HEAD(self):
-        self.send_response(200)
-        self.end_headers()
+        self.wfile.write(b"Crypto Sniper Auto-Bot is Live!")
+
     def log_message(self, format, *args):
-        pass
+        return
 
 
 def start_web_server():
-    port = int(os.environ.get("PORT", 10000))
-    server = HTTPServer(("0.0.0.0", port), DummyHandler)
+    server = HTTPServer(("0.0.0.0", PORT), HealthHandler)
+    print(f"Health server running on port {PORT}", flush=True)
     server.serve_forever()
 
 
-def send_telegram(msg, parse_mode="Markdown"):
+# ==========================================
+# 3. TELEGRAM HELPER
+# ==========================================
+def send_telegram(text, chat_id=None):
+    target = chat_id or STATE.get("chat_id")
+    if not TELEGRAM_TOKEN or not target:
+        print(f"[TG SKIP] {text}", flush=True)
+        return
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-    payload = {"chat_id": CHAT_ID, "text": msg}
-    if parse_mode:
-        payload["parse_mode"] = parse_mode
     try:
-        r = requests.post(url, json=payload, timeout=10)
-        if r.status_code != 200 and parse_mode:
-            requests.post(url, json={"chat_id": CHAT_ID, "text": msg}, timeout=10)
+        requests.post(
+            url,
+            json={"chat_id": target, "text": text, "parse_mode": "HTML"},
+            timeout=15,
+        )
     except Exception as e:
-        print(f"Telegram Error: {e}", flush=True)
+        print(f"Telegram send error: {e}", flush=True)
 
 
-def ask_gemini(prompt_text):
-    """Aapki API key ke active Gemini models auto-detect karke reply laata hai"""
-    key = os.environ.get("GEMINI_API_KEY", GEMINI_API_KEY).strip()
-    if not key:
-        return None, "GEMINI_API_KEY Render Environment mein set nahi hai."
-
-    candidate_models = []
-    try:
-        list_url = f"https://generativelanguage.googleapis.com/v1beta/models?key={key}"
-        lr = requests.get(list_url, timeout=10)
-        if lr.status_code == 200:
-            for m in lr.json().get("models", []):
-                if "generateContent" in m.get("supportedGenerationMethods", []):
-                    name = m["name"].replace("models/", "")
-                    if "gemini" in name and not any(x in name for x in ["image", "tts", "embedding", "vision", "audio"]):
-                        candidate_models.append(name)
-    except Exception:
-        pass
-
-    flash_first = [m for m in candidate_models if "flash" in m and "lite" not in m]
-    other_models = [m for m in candidate_models if m not in flash_first]
-    models_to_try = (flash_first + other_models)[:4] or ["gemini-2.5-flash", "gemini-2.0-flash"]
-
-    last_err = ""
-    for model in models_to_try:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+# ==========================================
+# 4. GEMINI AI HELPER (35s Timeout + Fallback)
+# ==========================================
+def ask_gemini(prompt):
+    if not GEMINI_API_KEY:
+        return "AI Note: GEMINI_API_KEY missing."
+    models = [
+        "gemini-flash-latest",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+    ]
+    for model in models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}"
         try:
-            r = requests.post(
+            res = requests.post(
                 url,
-                json={"contents": [{"parts": [{"text": prompt_text}]}]},
-                timeout=15
+                json={"contents": [{"parts": [{"text": prompt}]}]},
+                timeout=35,
             )
-            if r.status_code == 200:
-                data = r.json()
-                return data["candidates"][0]["content"]["parts"][0]["text"].strip(), None
+            if res.status_code == 200:
+                data = res.json()
+                candidates = data.get("candidates", [])
+                if candidates:
+                    parts = candidates[0].get("content", {}).get("parts", [])
+                    if parts and parts[0].get("text"):
+                        return parts[0]["text"].strip()
             else:
-                last_err = f"[{model}] HTTP {r.status_code}: {r.text[:100]}"
-                print(f"Gemini {model} Error -> {last_err}", flush=True)
+                print(f"Gemini {model} skipped (HTTP {res.status_code})", flush=True)
         except Exception as e:
-            last_err = f"[{model}] {str(e)}"
-            print(f"Gemini {model} Exception -> {last_err}", flush=True)
-    return None, last_err
+            print(f"Gemini {model} error: {e}", flush=True)
+    return "AI Note: Gemini server busy hai, pure technical M5 Sniper setup active hai."
 
 
-def get_live_price(symbol):
-    endpoints = [
-        f"https://data-api.binance.vision/api/v3/ticker/price?symbol={symbol}",
-        f"https://api.binance.us/api/v3/ticker/price?symbol={symbol}"
-    ]
-    for url in endpoints:
+# ==========================================
+# 5. DELTA EXCHANGE CLIENT (WITH STATIC PROXY)
+# ==========================================
+class DeltaClient:
+    def __init__(self):
+        self.base_url = DELTA_BASE_URL
+        self.api_key = DELTA_API_KEY
+        self.api_secret = DELTA_API_SECRET
+        self.proxies = {"http": PROXY_URL, "https": PROXY_URL} if PROXY_URL else None
+        self.products_cache = {}
+
+    def check_proxy_ip(self):
         try:
-            r = requests.get(url, timeout=5)
-            if r.status_code == 200:
-                return float(r.json()["price"])
-        except Exception:
-            pass
+            r = requests.get("https://api.ipify.org?format=json", proxies=self.proxies, timeout=15)
+            return r.json().get("ip", "Unknown")
+        except Exception as e:
+            return f"Proxy Error: {e}"
+
+    def _sign(self, method, timestamp, path, query_string, payload):
+        message = f"{method}{timestamp}{path}{query_string}{payload}"
+        return hmac.new(
+            self.api_secret.encode("utf-8"),
+            message.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+
+    def _request(self, method, path, params=None, body=None, auth=False):
+        query_string = ""
+        if params:
+            query_string = "?" + urllib.parse.urlencode(params)
+        payload = json.dumps(body, separators=(",", ":")) if body is not None else ""
+        url = f"{self.base_url}{path}{query_string}"
+
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "User-Agent": "python-sniper-bot/1.0",
+        }
+        if auth:
+            if not self.api_key or not self.api_secret:
+                return {"success": False, "error": "DELTA_API_KEY ya SECRET missing hai"}
+            ts = str(int(time.time()))
+            headers["api-key"] = self.api_key
+            headers["timestamp"] = ts
+            headers["signature"] = self._sign(method.upper(), ts, path, query_string, payload)
+
+        # Use proxy ONLY for authenticated calls to save free bandwidth
+        use_proxies = self.proxies if auth else None
+        try:
+            resp = requests.request(
+                method.upper(),
+                url,
+                headers=headers,
+                data=payload if payload else None,
+                proxies=use_proxies,
+                timeout=20,
+            )
+            try:
+                return resp.json()
+            except Exception:
+                return {"success": False, "error": f"HTTP {resp.status_code}: {resp.text[:200]}"}
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
+    def get_product(self, symbol):
+        if symbol in self.products_cache:
+            return self.products_cache[symbol]
+        res = self._request("GET", f"/v2/products/{symbol}", auth=False)
+        if res.get("success") and res.get("result"):
+            self.products_cache[symbol] = res["result"]
+            return res["result"]
+        return None
+
+    def get_candles(self, symbol, resolution="5m", limit=100):
+        end_ts = int(time.time())
+        start_ts = end_ts - (limit * 5 * 60) - 900
+        res = self._request(
+            "GET",
+            "/v2/history/candles",
+            params={"resolution": resolution, "symbol": symbol, "start": start_ts, "end": end_ts},
+            auth=False,
+        )
+        if not res.get("success") or not res.get("result"):
+            return []
+        candles = res["result"]
+        candles.sort(key=lambda x: x["time"])
+        return candles
+
+    def get_ticker(self, symbol):
+        res = self._request("GET", f"/v2/tickers/{symbol}", auth=False)
+        if res.get("success"):
+            return res.get("result")
+        return None
+
+    def get_balance(self):
+        res = self._request("GET", "/v2/wallet/balances", auth=True)
+        if not res.get("success"):
+            return None, res.get("error", res)
+        balances = res.get("result", [])
+        for asset in ("USD", "USDT"):
+            for item in balances:
+                if item.get("asset_symbol") == asset:
+                    return float(item.get("available_balance", 0)), asset
+        if balances:
+            return float(balances[0].get("available_balance", 0)), balances[0].get("asset_symbol", "USD")
+        return 0.0, "USD"
+
+    def get_open_positions(self):
+        res = self._request("GET", "/v2/positions/margined", auth=True)
+        if not res.get("success"):
+            return [], res.get("error", res)
+        positions = [p for p in res.get("result", []) if float(p.get("size", 0)) != 0]
+        return positions, None
+
+    def set_leverage(self, product_id, leverage):
+        return self._request(
+            "POST",
+            f"/v2/products/{product_id}/orders/leverage",
+            body={"leverage": str(int(leverage))},
+            auth=True,
+        )
+
+    def place_bracket_market_order(self, product_id, side, size, sl_str, tp_str):
+        body = {
+            "product_id": int(product_id),
+            "size": int(size),
+            "side": side,
+            "order_type": "market_order",
+            "bracket_stop_loss_price": sl_str,
+            "bracket_take_profit_price": tp_str,
+            "bracket_stop_trigger_method": "mark_price",
+        }
+        return self._request("POST", "/v2/orders", body=body, auth=True)
+
+    def get_open_orders(self, product_id=None):
+        params = {"state": "open"}
+        if product_id:
+            params["product_id"] = int(product_id)
+        res = self._request("GET", "/v2/orders", params=params, auth=True)
+        if res.get("success"):
+            return res.get("result", [])
+        return []
+
+    def move_sl_to_breakeven(self, product_id, side, size, be_price_str):
+        orders = self.get_open_orders(product_id)
+        sl_order = None
+        for o in orders:
+            if o.get("stop_order_type") == "stop_loss_order":
+                sl_order = o
+                break
+
+        if sl_order:
+            edit_body = {
+                "id": sl_order["id"],
+                "product_id": int(product_id),
+                "stop_price": be_price_str,
+            }
+            if sl_order.get("order_type") == "limit_order":
+                edit_body["limit_price"] = be_price_str
+            res = self._request("PUT", "/v2/orders", body=edit_body, auth=True)
+            if res.get("success"):
+                return True, "SL Breakeven par shift ho gaya."
+
+        # Fallback: place reduce-only stop market order at breakeven
+        close_side = "sell" if side == "buy" else "buy"
+        new_sl = {
+            "product_id": int(product_id),
+            "size": int(size),
+            "side": close_side,
+            "order_type": "market_order",
+            "stop_order_type": "stop_loss_order",
+            "stop_price": be_price_str,
+            "reduce_only": True,
+        }
+        res2 = self._request("POST", "/v2/orders", body=new_sl, auth=True)
+        if res2.get("success"):
+            if sl_order:
+                self._request("DELETE", "/v2/orders", body={"id": sl_order["id"], "product_id": int(product_id)}, auth=True)
+            return True, "Naya Breakeven SL order lag gaya."
+        return False, str(res2.get("error", res2))
+
+    def close_all_positions(self):
+        self._request("DELETE", "/v2/orders/all", body={}, auth=True)
+        return self._request(
+            "POST",
+            "/v2/positions/close_all",
+            body={"close_all_portfolio": True, "close_all_isolated": True},
+            auth=True,
+        )
+
+
+delta = DeltaClient()
+
+
+# ==========================================
+# 6. TECHNICAL INDICATORS & M5 SNIPER LOGIC
+# ==========================================
+def round_to_tick(price, tick_size):
+    tick = Decimal(str(tick_size))
+    val = Decimal(str(price))
+    rounded = (val / tick).quantize(Decimal("1"), rounding=ROUND_HALF_UP) * tick
+    return format(rounded.normalize(), "f")
+
+
+def calc_ema(values, period):
+    if len(values) < period:
+        return []
+    k = 2.0 / (period + 1)
+    ema = [sum(values[:period]) / period]
+    for v in values[period:]:
+        ema.append((v * k) + (ema[-1] * (1 - k)))
+    return [None] * (period - 1) + ema
+
+
+def calc_rsi(closes, period=14):
+    if len(closes) < period + 1:
+        return 50.0
+    gains, losses = [], []
+    for i in range(1, len(closes)):
+        diff = closes[i] - closes[i - 1]
+        gains.append(max(diff, 0.0))
+        losses.append(abs(min(diff, 0.0)))
+    avg_gain = sum(gains[:period]) / period
+    avg_loss = sum(losses[:period]) / period
+    for i in range(period, len(gains)):
+        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
+        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
+    if avg_loss == 0:
+        return 100.0
+    rs = avg_gain / avg_loss
+    return 100.0 - (100.0 / (1.0 + rs))
+
+
+def calc_atr(candles, period=14):
+    if len(candles) < period + 1:
+        return 0.0
+    trs = []
+    for i in range(1, len(candles)):
+        h = float(candles[i]["high"])
+        l = float(candles[i]["low"])
+        pc = float(candles[i - 1]["close"])
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+    return sum(trs[-period:]) / period
+
+
+def analyze_m5_sniper(symbol, candles):
+    # Use last CLOSED candle: candles[-2]
+    if len(candles) < 60:
+        return None
+    closed = candles[:-1]
+    closes = [float(c["close"]) for c in closed]
+    highs = [float(c["high"]) for c in closed]
+    lows = [float(c["low"]) for c in closed]
+    opens = [float(c["open"]) for c in closed]
+    vols = [float(c["volume"]) for c in closed]
+
+    ema21 = calc_ema(closes, 21)[-1]
+    ema50 = calc_ema(closes, 50)[-1]
+    rsi = calc_rsi(closes, 14)
+    atr = calc_atr(closed, 14)
+    vol_ma = sum(vols[-21:-1]) / 20.0 if len(vols) >= 21 else vols[-1]
+
+    c_open, c_high, c_low, c_close, c_vol = opens[-1], highs[-1], lows[-1], closes[-1], vols[-1]
+    prev_swing_low = min(lows[-11:-1])
+    prev_swing_high = max(highs[-11:-1])
+
+    # Volume confirmation
+    vol_ok = c_vol >= (vol_ma * 1.1)
+
+    # LONG SNIPER: Uptrend + (Liquidity Sweep of recent low OR EMA21 Pullback Rejection) + Bullish Close
+    if ema21 > ema50 and c_close > c_open and 45 <= rsi <= 68 and vol_ok:
+        swept_low = c_low < prev_swing_low and c_close > prev_swing_low
+        ema_pullback = c_low <= ema21 * 1.0015 and c_close > ema21
+        if swept_low or ema_pullback:
+            entry = c_close
+            raw_sl = min(c_low, prev_swing_low) - (atr * 0.25)
+            sl_dist = entry - raw_sl
+            if sl_dist <= 0 or (sl_dist / entry) < 0.0012 or (sl_dist / entry) > 0.025:
+                return None
+            tp = entry + (sl_dist * STATE["rr_ratio"])
+            reason = "Liquidity Sweep + Bullish Reclaim" if swept_low else "EMA21 Pullback Rejection"
+            return {
+                "symbol": symbol,
+                "side": "buy",
+                "entry": entry,
+                "sl": raw_sl,
+                "tp": tp,
+                "rsi": round(rsi, 1),
+                "reason": reason,
+                "candle_ts": closed[-1]["time"],
+            }
+
+    # SHORT SNIPER: Downtrend + (Liquidity Sweep of recent high OR EMA21 Pullback Rejection) + Bearish Close
+    if ema21 < ema50 and c_close < c_open and 32 <= rsi <= 55 and vol_ok:
+        swept_high = c_high > prev_swing_high and c_close < prev_swing_high
+        ema_pullback = c_high >= ema21 * 0.9985 and c_close < ema21
+        if swept_high or ema_pullback:
+            entry = c_close
+            raw_sl = max(c_high, prev_swing_high) + (atr * 0.25)
+            sl_dist = raw_sl - entry
+            if sl_dist <= 0 or (sl_dist / entry) < 0.0012 or (sl_dist / entry) > 0.025:
+                return None
+            tp = entry - (sl_dist * STATE["rr_ratio"])
+            reason = "Liquidity Sweep + Bearish Rejection" if swept_high else "EMA21 Pullback Rejection"
+            return {
+                "symbol": symbol,
+                "side": "sell",
+                "entry": entry,
+                "sl": raw_sl,
+                "tp": tp,
+                "rsi": round(rsi, 1),
+                "reason": reason,
+                "candle_ts": closed[-1]["time"],
+            }
+
     return None
 
 
-def fetch_klines(symbol, interval="5m", limit=150):
-    endpoints = [
-        f"https://data-api.binance.vision/api/v3/klines?symbol={symbol}&interval={interval}&limit={limit}",
-        f"https://api.binance.us/api/v3/klines?symbol={symbol}&interval={interval}&limit={limit}"
-    ]
-    for url in endpoints:
-        try:
-            r = requests.get(url, timeout=10)
-            if r.status_code == 200:
-                data = r.json()
-                if isinstance(data, list) and len(data) > 0:
-                    df = pd.DataFrame(data, columns=[
-                        "open_time", "Open", "High", "Low", "Close", "Volume",
-                        "close_time", "qav", "num_trades", "taker_base_vol", "taker_quote_vol", "ignore"
-                    ])
-                    for col in ["Open", "High", "Low", "Close", "Volume"]:
-                        df[col] = df[col].astype(float)
-                    df["open_time"] = pd.to_datetime(df["open_time"], unit="ms", utc=True)
-                    df = df.set_index("open_time")
-                    return df
-        except Exception:
-            pass
-    return None
+# ==========================================
+# 7. AUTO-EXECUTION & RISK SIZING ENGINE
+# ==========================================
+def execute_sniper_trade(signal):
+    symbol = signal["symbol"]
+    side = signal["side"]
 
+    if STATE["kill_switch_hit"]:
+        return "Kill-Switch active hai — aaj koi nayi trade nahi lagegi."
 
-def add_indicators(df):
-    df["EMA9"] = df["Close"].ewm(span=9, adjust=False).mean()
-    df["EMA21"] = df["Close"].ewm(span=21, adjust=False).mean()
-    df["EMA50"] = df["Close"].ewm(span=50, adjust=False).mean()
-    df["VOL_MA"] = df["Volume"].rolling(20).mean()
+    positions, err = delta.get_open_positions()
+    if err:
+        return f"Position check fail: {err}"
 
-    delta = df["Close"].diff()
-    gain = (delta.where(delta > 0, 0)).rolling(14).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(14).mean().replace(0, 1e-9)
-    df["RSI"] = 100 - (100 / (1 + (gain / loss)))
+    if len(positions) >= STATE["max_open_trades"]:
+        return f"Max open trades ({STATE['max_open_trades']}) limit poori hai."
 
-    ema12 = df["Close"].ewm(span=12, adjust=False).mean()
-    ema26 = df["Close"].ewm(span=26, adjust=False).mean()
-    df["MACD"] = ema12 - ema26
-    df["MACD_SIGNAL"] = df["MACD"].ewm(span=9, adjust=False).mean()
-    df["MACD_HIST"] = df["MACD"] - df["MACD_SIGNAL"]
+    for p in positions:
+        if p.get("product_symbol") == symbol:
+            return f"{symbol} mein pehle se open trade chal rahi hai."
 
-    high, low, close = df["High"], df["Low"], df["Close"]
-    plus_dm = high.diff().where((high.diff() > -low.diff()) & (high.diff() > 0), 0.0)
-    minus_dm = (-low.diff()).where((-low.diff() > high.diff()) & (-low.diff() > 0), 0.0)
-    tr = pd.concat([high - low, (high - close.shift()).abs(), (low - close.shift()).abs()], axis=1).max(axis=1)
-    df["ATR"] = tr.rolling(14).mean().replace(0, 1e-9)
-    plus_di = 100 * (plus_dm.rolling(14).mean() / df["ATR"])
-    minus_di = 100 * (minus_dm.rolling(14).mean() / df["ATR"])
-    dx = (np.abs(plus_di - minus_di) / (plus_di + minus_di).replace(0, 1e-9)) * 100
-    df["ADX"] = dx.rolling(14).mean()
-    return df
+    product = delta.get_product(symbol)
+    if not product:
+        return f"{symbol} product info nahi mili."
 
+    product_id = product["id"]
+    contract_value = float(product.get("contract_value", 0.001))
+    tick_size = float(product.get("tick_size", 0.5))
 
-def detect_recent_fvg(df):
-    bull_fvg, bear_fvg = None, None
-    for i in range(len(df) - 15, len(df) - 2):
-        c1_high = float(df["High"].iloc[i - 1])
-        c1_low = float(df["Low"].iloc[i - 1])
-        c3_low = float(df["Low"].iloc[i + 1])
-        c3_high = float(df["High"].iloc[i + 1])
-        if c3_low > c1_high:
-            bull_fvg = (c1_high, c3_low)
-        if c3_high < c1_low:
-            bear_fvg = (c3_high, c1_low)
-    return bull_fvg, bear_fvg
+    balance, asset = delta.get_balance()
+    if balance is None or balance <= 0:
+        return f"Balance fetch fail ya zero hai: {asset}"
 
+    # Track daily start balance for Kill-Switch
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    with STATE_LOCK:
+        if STATE["current_utc_day"] != today or STATE["day_start_balance"] is None:
+            STATE["current_utc_day"] = today
+            STATE["day_start_balance"] = balance
+            STATE["kill_switch_hit"] = False
 
-def get_mtf_bias(symbol):
-    """15m aur 1H se smart intraday bias"""
-    df_15m = fetch_klines(symbol, "15m", limit=80)
-    df_1h = fetch_klines(symbol, "1h", limit=80)
+    ticker = delta.get_ticker(symbol)
+    live_price = float(ticker["mark_price"]) if ticker and ticker.get("mark_price") else signal["entry"]
 
-    bias_15m, bias_1h = "NEUTRAL", "NEUTRAL"
+    sl_dist = abs(live_price - signal["sl"])
+    if sl_dist <= 0:
+        return "Invalid SL distance."
 
-    if df_15m is not None and len(df_15m) >= 55:
-        df_15m["EMA21"] = df_15m["Close"].ewm(span=21, adjust=False).mean()
-        last = df_15m.iloc[-2]
-        if float(last["Close"]) > float(last["EMA21"]):
-            bias_15m = "BULLISH"
-        elif float(last["Close"]) < float(last["EMA21"]):
-            bias_15m = "BEARISH"
+    risk_usd = balance * (STATE["risk_pct"] / 100.0)
+    coin_qty = risk_usd / sl_dist
+    raw_contracts = int(math.floor(coin_qty / contract_value))
 
-    if df_1h is not None and len(df_1h) >= 55:
-        df_1h["EMA50"] = df_1h["Close"].ewm(span=50, adjust=False).mean()
-        last_1h = df_1h.iloc[-2]
-        if float(last_1h["Close"]) > float(last_1h["EMA50"]):
-            bias_1h = "BULLISH"
-        elif float(last_1h["Close"]) < float(last_1h["EMA50"]):
-            bias_1h = "BEARISH"
+    # Margin safety cap (max 80% of available balance * leverage)
+    max_contracts = int(math.floor(((balance * 0.80) * STATE["leverage"]) / (live_price * contract_value)))
+    contracts = max(1, min(raw_contracts, max_contracts)) if max_contracts >= 1 else 0
 
-    if bias_15m == "BULLISH" and bias_1h == "BULLISH":
-        return "STRONG_BULL", bias_15m, bias_1h
-    elif bias_15m == "BEARISH" and bias_1h == "BEARISH":
-        return "STRONG_BEAR", bias_15m, bias_1h
-    elif bias_15m != "NEUTRAL":
-        return bias_15m, bias_15m, bias_1h
-    return bias_1h, bias_15m, bias_1h
+    if contracts < 1:
+        return f"Balance (${balance:.2f}) is trade ke liye kam hai."
 
+    sl_str = round_to_tick(signal["sl"], tick_size)
+    tp_str = round_to_tick(signal["tp"], tick_size)
 
-def format_price(symbol, price):
-    if symbol == "XRPUSDT":
-        return f"{price:.4f}"
-    return f"{price:.2f}"
+    # Set leverage before order
+    delta.set_leverage(product_id, STATE["leverage"])
 
+    order_res = delta.place_bracket_market_order(product_id, side, contracts, sl_str, tp_str)
+    if not order_res.get("success"):
+        return f"Order Reject: {order_res.get('error', order_res)}"
 
-def verify_signal_with_ai(symbol, direction, setup_name, entry_str, sl_str, tp_str, mtf_bias, rsi, adx):
-    prompt = (
-        f"You are an intraday crypto sniper scalping analyst. Evaluate this M5 setup:\n"
-        f"- Pair: {symbol} | Direction: {direction} | Setup: {setup_name}\n"
-        f"- Market Bias: {mtf_bias}\n"
-        f"- Entry: {entry_str} | SL: {sl_str} | TP: {tp_str}\n"
-        f"- 5m RSI: {rsi:.1f} | ADX: {adx:.1f}\n\n"
-        f"Reply ONLY in valid JSON:\n"
-        f'{{"decision": "APPROVE" or "REJECT", "confidence": 80, "reason": "Short 2-line Hinglish insight"}}\n'
-        f"Approve if setup makes solid intraday sense (confidence >= 68). Reject only obvious traps."
+    with STATE_LOCK:
+        STATE["active_trades"][symbol] = {
+            "product_id": product_id,
+            "side": side,
+            "entry": live_price,
+            "sl": float(sl_str),
+            "tp": float(tp_str),
+            "size": contracts,
+            "tick_size": tick_size,
+            "be_moved": False,
+        }
+
+    return (
+        f"ORDER EXECUTED ({DELTA_MODE.upper()})\n"
+        f"Contracts: {contracts} | Leverage: {STATE['leverage']}x\n"
+        f"Risk: ${risk_usd:.2f} ({STATE['risk_pct']}%) | SL: {sl_str} | TP: {tp_str}"
     )
-    raw, _ = ask_gemini(prompt)
-    if not raw:
-        return True, 78, "M5 structure, momentum aur intraday trend cleanly aligned hain."
-    try:
-        clean = raw.replace("```json", "").replace("```", "").strip()
-        parsed = json.loads(clean)
-        decision = parsed.get("decision", "APPROVE").upper()
-        conf = int(parsed.get("confidence", 78))
-        reason = parsed.get("reason", "Clean intraday crypto alignment.")
-        return (decision == "APPROVE" and conf >= 68), conf, reason
-    except Exception:
-        return True, 78, "M5 price action aur volume confirmation strong hai."
 
 
-def track_active_trade(symbol, live_price):
-    """Live trade ko track karke 1:1 Breakeven, TP aur SL alert bhejta hai"""
-    trade = active_trades.get(symbol)
-    if not trade or live_price is None:
-        return
+# ==========================================
+# 8. BACKGROUND LOOPS (SCANNER + BREAKEVEN)
+# ==========================================
+def run_scan(manual=False):
+    found_any = False
+    for symbol in SYMBOLS:
+        candles = delta.get_candles(symbol, resolution="5m", limit=100)
+        if not candles:
+            continue
+        sig = analyze_m5_sniper(symbol, candles)
+        if not sig:
+            continue
 
-    # 4 ghante baad purani trade auto-close kar dein tracking se
-    if time.time() - trade["opened_at"] > 14400:
-        del active_trades[symbol]
-        return
+        last_ts = STATE["last_candle_ts"].get(symbol)
+        if not manual and last_ts == sig["candle_ts"]:
+            continue
 
-    d = trade["dir"]
-    entry = trade["entry"]
-    sl = trade["sl"]
-    tp = trade["tp"]
-    sl_dist = trade["sl_dist"]
+        STATE["last_candle_ts"][symbol] = sig["candle_ts"]
+        found_any = True
 
-    if d == "BUY":
-        if live_price >= tp:
-            send_telegram(f"🎯 *#{symbol} BUY TP HIT!*\n• Entry: `{format_price(symbol, entry)}` → Exit: `{format_price(symbol, live_price)}`\n• Result: *1:2 RR Target Booked!*")
-            del active_trades[symbol]
-        elif not trade["be_hit"] and live_price >= (entry + sl_dist):
-            trade["be_hit"] = True
-            send_telegram(f"⚡ *#{symbol} BUY 1:1 HIT!*\n• Live Price: `{format_price(symbol, live_price)}`\n• Action: *SL ko Entry (`{format_price(symbol, entry)}`) par shift karke Risk-Free kar lein!*")
-        elif live_price <= (entry if trade["be_hit"] else sl):
-            status = "BREAKEVEN CLOSED (No Loss)" if trade["be_hit"] else "SL HIT"
-            send_telegram(f"🛑 *#{symbol} BUY {status}*\n• Live Price: `{format_price(symbol, live_price)}`")
-            del active_trades[symbol]
+        # Optional AI Review (only on real trigger -> prevents 429)
+        ai_prompt = (
+            f"2 chhoti lines mein Hinglish analysis do: {symbol} M5 {sig['side'].upper()} setup "
+            f"({sig['reason']}), Entry {sig['entry']:.4f}, SL {sig['sl']:.4f}, TP {sig['tp']:.4f}, RSI {sig['rsi']}."
+        )
+        ai_note = ask_gemini(ai_prompt)
 
-    elif d == "SELL":
-        if live_price <= tp:
-            send_telegram(f"🎯 *#{symbol} SELL TP HIT!*\n• Entry: `{format_price(symbol, entry)}` → Exit: `{format_price(symbol, live_price)}`\n• Result: *1:2 RR Target Booked!*")
-            del active_trades[symbol]
-        elif not trade["be_hit"] and live_price <= (entry - sl_dist):
-            trade["be_hit"] = True
-            send_telegram(f"⚡ *#{symbol} SELL 1:1 HIT!*\n• Live Price: `{format_price(symbol, live_price)}`\n• Action: *SL ko Entry (`{format_price(symbol, entry)}`) par shift karke Risk-Free kar lein!*")
-        elif live_price >= (entry if trade["be_hit"] else sl):
-            status = "BREAKEVEN CLOSED (No Loss)" if trade["be_hit"] else "SL HIT"
-            send_telegram(f"🛑 *#{symbol} SELL {status}*\n• Live Price: `{format_price(symbol, live_price)}`")
-            del active_trades[symbol]
+        exec_msg = "Auto-Trade OFF hai (Sirf Signal). Chalu karne ke liye /auto_on bhejein."
+        if STATE["auto_trade"]:
+            exec_msg = execute_sniper_trade(sig)
+
+        direction = "LONG (BUY)" if sig["side"] == "buy" else "SHORT (SELL)"
+        msg = (
+            f"<b>M5 SNIPER ALERT: {symbol}</b>\n"
+            f"Direction: <b>{direction}</b>\n"
+            f"Setup: {sig['reason']}\n"
+            f"Entry: <code>{sig['entry']:.4f}</code>\n"
+            f"SL: <code>{sig['sl']:.4f}</code> | TP: <code>{sig['tp']:.4f}</code>\n"
+            f"RSI: {sig['rsi']}\n\n"
+            f"<b>Execution:</b> {exec_msg}\n\n"
+            f"<b>AI View:</b> {ai_note}"
+        )
+        send_telegram(msg)
+
+    utc_now = datetime.now(timezone.utc).strftime("%H:%M UTC")
+    print(f"[{utc_now}] BTC & XRP M5 scan completed.", flush=True)
+    return found_any
 
 
-def telegram_chat_listener():
-    global last_update_id
-    try:
-        requests.get(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/deleteWebhook", timeout=5)
-    except Exception:
-        pass
-
-    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates"
+def scanner_loop():
     while True:
         try:
-            params = {"timeout": 15}
-            if last_update_id is not None:
-                params["offset"] = last_update_id + 1
-            r = requests.get(url, params=params, timeout=20)
-            if r.status_code == 200:
-                updates = r.json().get("result", [])
-                for upd in updates:
-                    last_update_id = upd["update_id"]
-                    msg = upd.get("message") or upd.get("edited_message") or upd.get("channel_post")
-                    if not msg or "text" not in msg:
-                        continue
-                    chat_id = str(msg["chat"]["id"])
-                    user_text = msg["text"].strip()
-                    if chat_id != str(CHAT_ID) or user_text.startswith("/start"):
-                        continue
-
-                    summary_lines = []
-                    for sym in SYMBOLS:
-                        lp = get_live_price(sym)
-                        mtf, b15, b1h = get_mtf_bias(sym)
-                        df_s = fetch_klines(sym, "5m", limit=50)
-                        rsi_s, adx_s = "N/A", "N/A"
-                        if df_s is not None and len(df_s) > 30:
-                            df_s = add_indicators(df_s)
-                            rsi_s = f"{float(df_s['RSI'].iloc[-2]):.1f}"
-                            adx_s = f"{float(df_s['ADX'].iloc[-2]):.1f}"
-                            if lp is None:
-                                lp = float(df_s["Close"].iloc[-1])
-                        p_str = format_price(sym, lp) if lp else "N/A"
-                        t_info = active_trades.get(sym)
-                        t_str = f" | Active {t_info['dir']} @ {format_price(sym, t_info['entry'])}" if t_info else ""
-                        summary_lines.append(f"• {sym}: {p_str} | Bias: 15m {b15}, 1H {b1h} | 5m RSI: {rsi_s}, ADX: {adx_s}{t_str}")
-
-                    live_context = "\n".join(summary_lines)
-                    ai_prompt = (
-                        f"You are Vishal's personal Crypto (BTC & XRP) AI Trading Assistant on Telegram. Reply in natural, friendly Hinglish (max 5-6 short lines).\n"
-                        f"Live Market Data:\n{live_context}\n"
-                        f"User's Question: {user_text}"
-                    )
-                    reply, err = ask_gemini(ai_prompt)
-                    if reply:
-                        send_telegram(f"🤖 Crypto AI Analyst:\n{reply}", parse_mode=None)
-                    else:
-                        send_telegram(
-                            f"📊 Live BTC & XRP Status:\n{live_context}\n⚠️ AI Note: {err}",
-                            parse_mode=None
-                        )
-            elif r.status_code == 409:
-                time.sleep(3)
+            run_scan(manual=False)
         except Exception as e:
-            print(f"Chat Listener Error: {e}", flush=True)
+            print(f"Scanner loop error: {e}", flush=True)
+        time.sleep(SCAN_INTERVAL_SEC)
+
+
+def trade_monitor_loop():
+    while True:
+        try:
+            if STATE["auto_trade"] or STATE["active_trades"]:
+                positions, err = delta.get_open_positions()
+                if not err:
+                    open_symbols = {p.get("product_symbol"): p for p in positions}
+
+                    # 1. Check 1:1 Breakeven for tracked trades
+                    for symbol, trade in list(STATE["active_trades"].items()):
+                        if symbol not in open_symbols:
+                            # Trade closed (TP or SL hit)
+                            STATE["active_trades"].pop(symbol, None)
+                            send_telegram(f"<b>{symbol} Trade Closed</b> (TP ya SL hit ho gaya). Live status ke liye /balance check karein.")
+                            continue
+
+                        if not trade["be_moved"]:
+                            pos = open_symbols[symbol]
+                            mark_price = float(pos.get("mark_price", 0))
+                            entry = float(pos.get("entry_price", trade["entry"]))
+                            sl = trade["sl"]
+                            risk_dist = abs(entry - sl)
+
+                            hit_1to1 = False
+                            if trade["side"] == "buy" and mark_price >= (entry + risk_dist):
+                                hit_1to1 = True
+                                be_price = entry * 1.0005  # Small fee buffer
+                            elif trade["side"] == "sell" and mark_price <= (entry - risk_dist):
+                                hit_1to1 = True
+                                be_price = entry * 0.9995
+
+                            if hit_1to1:
+                                be_str = round_to_tick(be_price, trade["tick_size"])
+                                ok, info = delta.move_sl_to_breakeven(
+                                    trade["product_id"],
+                                    trade["side"],
+                                    abs(int(float(pos.get("size", trade["size"])))),
+                                    be_str,
+                                )
+                                if ok:
+                                    trade["be_moved"] = True
+                                    send_telegram(
+                                        f"<b>1:1 BREAKEVEN HIT: {symbol}</b>\n"
+                                        f"SL automatic <code>{be_str}</code> par shift kar diya gaya hai. Ab yeh risk-free trade hai!"
+                                    )
+                                else:
+                                    print(f"BE move failed for {symbol}: {info}", flush=True)
+
+                    # 2. Check Daily Max Loss Kill-Switch
+                    if STATE["day_start_balance"] and not STATE["kill_switch_hit"]:
+                        bal, _ = delta.get_balance()
+                        if bal is not None:
+                            unrealized = sum(float(p.get("unrealized_pnl", 0)) for p in positions)
+                            equity = bal + unrealized
+                            drawdown_pct = ((STATE["day_start_balance"] - equity) / STATE["day_start_balance"]) * 100.0
+                            if drawdown_pct >= STATE["max_daily_loss_pct"]:
+                                STATE["kill_switch_hit"] = True
+                                STATE["auto_trade"] = False
+                                send_telegram(
+                                    f"<b>DAILY KILL-SWITCH TRIGGERED!</b>\n"
+                                    f"Aaj ka loss {drawdown_pct:.2f}% ho gaya hai (Limit: {STATE['max_daily_loss_pct']}%).\n"
+                                    f"Auto-Trade band kar diya gaya hai. Emergency close ke liye /closeall bhejein."
+                                )
+        except Exception as e:
+            print(f"Monitor loop error: {e}", flush=True)
+        time.sleep(MONITOR_INTERVAL_SEC)
+
+
+# ==========================================
+# 9. TELEGRAM COMMAND HANDLER
+# ==========================================
+def handle_command(chat_id, text):
+    # Lock owner chat_id on first interaction if not set in ENV
+    if not STATE["chat_id"]:
+        STATE["chat_id"] = str(chat_id)
+    elif str(chat_id) != str(STATE["chat_id"]):
+        return  # Ignore unauthorized users
+
+    parts = text.strip().split()
+    cmd = parts[0].lower()
+
+    if cmd in ("/start", "/help"):
+        send_telegram(
+            f"<b>Delta Crypto M5 Sniper Bot ({DELTA_MODE.upper()})</b>\n\n"
+            f"/balance - Live balance & Proxy IP test\n"
+            f"/status - Current settings & Auto-Trade status\n"
+            f"/auto_on - Auto-Trading CHALU karein\n"
+            f"/auto_off - Auto-Trading BAND karein (sirf signals)\n"
+            f"/positions - Open trades dekhein\n"
+            f"/risk 1.5 - Risk % badlein\n"
+            f"/leverage 5 - Leverage badlein\n"
+            f"/scan - Abhi manual M5 scan karein\n"
+            f"/closeall - Emergency: Saari trades band karein\n"
+            f"/ai sawal - Gemini AI se kuch poochein",
+            chat_id,
+        )
+
+    elif cmd == "/balance":
+        proxy_ip = delta.check_proxy_ip()
+        bal, info = delta.get_balance()
+        if bal is None:
+            send_telegram(
+                f"<b>Delta Connection Error</b>\n"
+                f"Proxy IP: <code>{proxy_ip}</code>\n"
+                f"Server URL: <code>{DELTA_BASE_URL}</code>\n"
+                f"Error: <code>{info}</code>",
+                chat_id,
+            )
+        else:
+            if STATE["day_start_balance"] is None:
+                STATE["day_start_balance"] = bal
+            send_telegram(
+                f"<b>Delta Connection Verified!</b>\n"
+                f"Mode: <b>{DELTA_MODE.upper()}</b>\n"
+                f"Proxy IP: <code>{proxy_ip}</code>\n"
+                f"Available Balance: <b>${bal:,.2f} {info}</b>",
+                chat_id,
+            )
+
+    elif cmd == "/auto_on":
+        STATE["auto_trade"] = True
+        STATE["kill_switch_hit"] = False
+        send_telegram(
+            f"<b>AUTO-TRADING CHALU!</b>\n"
+            f"Mode: {DELTA_MODE.upper()} | Risk: {STATE['risk_pct']}% | Leverage: {STATE['leverage']}x\n"
+            f"Ab BTC/XRP M5 Sniper setup aate hi bot khud trade, SL, TP aur 1:1 Breakeven manage karega.",
+            chat_id,
+        )
+
+    elif cmd == "/auto_off":
+        STATE["auto_trade"] = False
+        send_telegram("<b>AUTO-TRADING BAND!</b>\nAb bot khud order nahi lagayega, sirf Telegram signals bhejega.", chat_id)
+
+    elif cmd == "/status":
+        status_txt = "ON" if STATE["auto_trade"] else "OFF"
+        send_telegram(
+            f"<b>Bot Status</b>\n"
+            f"Mode: <b>{DELTA_MODE.upper()}</b>\n"
+            f"Auto-Trade: <b>{status_txt}</b>\n"
+            f"Pairs: BTCUSD, XRPUSD (M5)\n"
+            f"Risk/Trade: {STATE['risk_pct']}% | Leverage: {STATE['leverage']}x\n"
+            f"RR Target: 1:{STATE['rr_ratio']} (1:1 Auto Breakeven)\n"
+            f"Daily Kill-Switch: -{STATE['max_daily_loss_pct']}%\n"
+            f"Active Tracked Trades: {len(STATE['active_trades'])}",
+            chat_id,
+        )
+
+    elif cmd == "/positions":
+        positions, err = delta.get_open_positions()
+        if err:
+            send_telegram(f"Error: <code>{err}</code>", chat_id)
+        elif not positions:
+            send_telegram("Abhi koi open position nahi hai.", chat_id)
+        else:
+            lines = ["<b>Open Positions:</b>"]
+            for p in positions:
+                sym = p.get("product_symbol")
+                sz = p.get("size")
+                ent = p.get("entry_price")
+                pnl = p.get("unrealized_pnl", "0")
+                lines.append(f"- <b>{sym}</b> | Size: {sz} | Entry: {ent} | PnL: {pnl}")
+            send_telegram("\n".join(lines), chat_id)
+
+    elif cmd == "/risk" and len(parts) > 1:
+        try:
+            val = float(parts[1])
+            if 0.2 <= val <= 5.0:
+                STATE["risk_pct"] = val
+                send_telegram(f"Risk per trade update ho kar <b>{val}%</b> set ho gaya hai.", chat_id)
+            else:
+                send_telegram("Safety ke liye risk 0.2% se 5.0% ke beech rakhein.", chat_id)
+        except ValueError:
+            send_telegram("Sahi format bhejein, jaise: /risk 1.5", chat_id)
+
+    elif cmd == "/leverage" and len(parts) > 1:
+        try:
+            val = int(parts[1])
+            if 1 <= val <= 20:
+                STATE["leverage"] = val
+                send_telegram(f"Leverage update ho kar <b>{val}x</b> set ho gaya hai.", chat_id)
+            else:
+                send_telegram("Safety ke liye leverage 1x se 20x ke beech rakhein.", chat_id)
+        except ValueError:
+            send_telegram("Sahi format bhejein, jaise: /leverage 5", chat_id)
+
+    elif cmd == "/scan":
+        send_telegram("BTCUSD aur XRPUSD ka live M5 scan chal raha hai...", chat_id)
+        found = run_scan(manual=True)
+        if not found:
+            send_telegram("Abhi BTC ya XRP par koi high-accuracy M5 Sniper setup nahi bana hai.", chat_id)
+
+    elif cmd == "/closeall":
+        res = delta.close_all_positions()
+        STATE["active_trades"].clear()
+        STATE["auto_trade"] = False
+        send_telegram(f"<b>EMERGENCY CLOSE TRIGGERED</b>\nAuto-Trade OFF kar diya gaya hai.\nResponse: <code>{str(res)[:250]}</code>", chat_id)
+
+    elif cmd == "/ai" and len(parts) > 1:
+        q = text[4:].strip()
+        ans = ask_gemini(f"Hinglish mein short aur direct jawab do: {q}")
+        send_telegram(ans, chat_id)
+
+
+def telegram_polling_loop():
+    offset = 0
+    while True:
+        if not TELEGRAM_TOKEN:
+            time.sleep(10)
+            continue
+        try:
+            url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates"
+            r = requests.get(url, params={"timeout": 30, "offset": offset}, timeout=35)
+            data = r.json()
+            for upd in data.get("result", []):
+                offset = upd["update_id"] + 1
+                msg = upd.get("message") or {}
+                txt = msg.get("text", "")
+                cid = msg.get("chat", {}).get("id")
+                if cid and txt.startswith("/"):
+                    handle_command(cid, txt)
+        except Exception as e:
+            print(f"TG polling error: {e}", flush=True)
             time.sleep(5)
 
 
-def run_bot():
-    btc_p = get_live_price("BTCUSDT")
-    xrp_p = get_live_price("XRPUSDT")
-    btc_str = format_price("BTCUSDT", btc_p) if btc_p else "Live"
-    xrp_str = format_price("XRPUSDT", xrp_p) if xrp_p else "Live"
-
-    send_telegram(
-        "🚀 *Next-Level M5 Crypto Sniper Bot Live!*\n"
-        f"• *Pairs (Only 2):* BTC (`{btc_str}`) | XRP (`{xrp_str}`)\n"
-        "• *Engine:* 5m Entry + 15m/1H Smart Bias (24/7)\n"
-        "• *Setups:* Liquidity Sweep + FVG + EMA Pullback + Breakout\n"
-        "• *Trade Manager:* Auto 1:1 Breakeven & TP/SL Tracking ON"
-    )
-
-    while True:
-        now_utc = datetime.now(timezone.utc)
-
-        for symbol in SYMBOLS:
-            try:
-                live_price = get_live_price(symbol)
-                track_active_trade(symbol, live_price)
-
-                df = fetch_klines(symbol, "5m", limit=120)
-                if df is None or len(df) < 60:
-                    continue
-
-                candle_time = df.index[-2]
-                candle_id = f"{symbol}_{candle_time}"
-
-                if last_alert_candles.get(symbol) == candle_id:
-                    continue
-                if (time.time() - last_signal_times.get(symbol, 0)) < COOLDOWN_SECONDS:
-                    continue
-
-                mtf_bias, b15, b1h = get_mtf_bias(symbol)
-                df = add_indicators(df)
-                bull_fvg, bear_fvg = detect_recent_fvg(df)
-
-                row = df.iloc[-2]
-                prev_row = df.iloc[-3]
-                sr_window = df.iloc[-18:-2]
-                sweep_window = df.iloc[-10:-2]
-
-                open_p, close_p = float(row["Open"]), float(row["Close"])
-                low_p, high_p = float(row["Low"]), float(row["High"])
-                ema9, ema21 = float(row["EMA9"]), float(row["EMA21"])
-                rsi, adx = float(row["RSI"]), float(row["ADX"])
-                macd_hist, prev_hist = float(row["MACD_HIST"]), float(prev_row["MACD_HIST"])
-                vol, vol_ma = float(row["Volume"]), float(row["VOL_MA"])
-                atr = float(row["ATR"])
-
-                if pd.isna(atr) or pd.isna(adx) or adx < 15:
-                    continue
-
-                key_res = float(sr_window["High"].max())
-                key_sup = float(sr_window["Low"].min())
-                recent_low = float(sweep_window["Low"].min())
-                recent_high = float(sweep_window["High"].max())
-
-                # Smart momentum
-                bull_mom = (42 <= rsi <= 74) and (macd_hist > prev_hist) and (close_p > open_p)
-                bear_mom = (26 <= rsi <= 58) and (macd_hist < prev_hist) and (close_p < open_p)
-
-                # 4 Sniper Setups
-                bull_sweep = (low_p < recent_low) and (close_p > recent_low) and (close_p > open_p) and (rsi <= 68)
-                bear_sweep = (high_p > recent_high) and (close_p < recent_high) and (close_p < open_p) and (rsi >= 32)
-
-                bull_fvg_hit = bull_fvg is not None and (low_p <= bull_fvg[1]) and (close_p > bull_fvg[0]) and bull_mom
-                bear_fvg_hit = bear_fvg is not None and (high_p >= bear_fvg[0]) and (close_p < bear_fvg[1]) and bear_mom
-
-                bull_pullback = (low_p <= ema21 or low_p <= ema9) and (close_p > ema9) and (ema9 > ema21) and bull_mom
-                bear_pullback = (high_p >= ema21 or high_p >= ema9) and (close_p < ema9) and (ema9 < ema21) and bear_mom
-
-                bull_breakout = (prev_row["Close"] <= key_res) and (close_p > key_res) and (vol >= vol_ma * 1.15) and bull_mom
-                bear_breakout = (prev_row["Close"] >= key_sup) and (close_p < key_sup) and (vol >= vol_ma * 1.15) and bear_mom
-
-                entry_price = live_price if live_price else close_p
-                sl_dist = min(max(atr * 1.8, entry_price * 0.0025), entry_price * 0.015)
-                tp_dist = sl_dist * 2.0
-
-                risk_usd = ACCOUNT_BALANCE * (RISK_PERCENT / 100.0)
-                pos_size_usd = round(risk_usd / (sl_dist / entry_price), 2)
-                sl_pct = round((sl_dist / entry_price) * 100, 2)
-                tp_pct = round((tp_dist / entry_price) * 100, 2)
-                candle_label = candle_time.strftime("%H:%M UTC")
-
-                allow_buy = mtf_bias in ["STRONG_BULL", "BULLISH"] or bull_sweep
-                allow_sell = mtf_bias in ["STRONG_BEAR", "BEARISH"] or bear_sweep
-
-                if allow_buy and (bull_sweep or bull_fvg_hit or bull_pullback or bull_breakout):
-                    setup_name = (
-                        "Liquidity Sweep Reversal" if bull_sweep else
-                        "5m Bullish FVG Retest" if bull_fvg_hit else
-                        "Volume Resistance Breakout" if bull_breakout else
-                        "EMA9/21 Trend Pullback"
-                    )
-                    sl_val = entry_price - sl_dist
-                    tp_val = entry_price + tp_dist
-                    be_val = entry_price + sl_dist
-
-                    entry_str = format_price(symbol, entry_price)
-                    sl_str = format_price(symbol, sl_val)
-                    tp_str = format_price(symbol, tp_val)
-                    be_str = format_price(symbol, be_val)
-
-                    approved, conf, ai_reason = verify_signal_with_ai(symbol, "BUY", setup_name, entry_str, sl_str, tp_str, mtf_bias, rsi, adx)
-                    last_alert_candles[symbol] = candle_id
-                    if approved:
-                        last_signal_times[symbol] = time.time()
-                        active_trades[symbol] = {"dir": "BUY", "entry": entry_price, "sl": sl_val, "tp": tp_val, "sl_dist": sl_dist, "be_hit": False, "opened_at": time.time()}
-                        send_telegram(
-                            f"🟢 *CRYPTO SNIPER BUY: #{symbol} (M5)*\n"
-                            f"• *Setup:* `{setup_name}`\n"
-                            f"• *Bias:* `15m {b15} | 1H {b1h}` | AI `{conf}/100`\n\n"
-                            f"• *Entry:* `{entry_str}`\n"
-                            f"• *Stop Loss (SL):* `{sl_str}` (`-{sl_pct}%`)\n"
-                            f"• *1:1 Breakeven:* `{be_str}`\n"
-                            f"• *Take Profit (TP):* `{tp_str}` (`+{tp_pct}%` | 1:2 RR)\n\n"
-                            f"🧠 *AI View:* _{ai_reason}_\n"
-                            f"📊 *Risk (${ACCOUNT_BALANCE:.0f}):* Pos `${pos_size_usd}` | Max Risk `${risk_usd:.2f}` | {candle_label}"
-                        )
-
-                elif allow_sell and (bear_sweep or bear_fvg_hit or bear_pullback or bear_breakout):
-                    setup_name = (
-                        "Liquidity Sweep Reversal" if bear_sweep else
-                        "5m Bearish FVG Retest" if bear_fvg_hit else
-                        "Volume Support Breakdown" if bear_breakout else
-                        "EMA9/21 Trend Pullback"
-                    )
-                    sl_val = entry_price + sl_dist
-                    tp_val = entry_price - tp_dist
-                    be_val = entry_price - sl_dist
-
-                    entry_str = format_price(symbol, entry_price)
-                    sl_str = format_price(symbol, sl_val)
-                    tp_str = format_price(symbol, tp_val)
-                    be_str = format_price(symbol, be_val)
-
-                    approved, conf, ai_reason = verify_signal_with_ai(symbol, "SELL", setup_name, entry_str, sl_str, tp_str, mtf_bias, rsi, adx)
-                    last_alert_candles[symbol] = candle_id
-                    if approved:
-                        last_signal_times[symbol] = time.time()
-                        active_trades[symbol] = {"dir": "SELL", "entry": entry_price, "sl": sl_val, "tp": tp_val, "sl_dist": sl_dist, "be_hit": False, "opened_at": time.time()}
-                        send_telegram(
-                            f"🔴 *CRYPTO SNIPER SELL: #{symbol} (M5)*\n"
-                            f"• *Setup:* `{setup_name}`\n"
-                            f"• *Bias:* `15m {b15} | 1H {b1h}` | AI `{conf}/100`\n\n"
-                            f"• *Entry:* `{entry_str}`\n"
-                            f"• *Stop Loss (SL):* `{sl_str}` (`+{sl_pct}%`)\n"
-                            f"• *1:1 Breakeven:* `{be_str}`\n"
-                            f"• *Take Profit (TP):* `{tp_str}` (`-{tp_pct}%` | 1:2 RR)\n\n"
-                            f"🧠 *AI View:* _{ai_reason}_\n"
-                            f"📊 *Risk (${ACCOUNT_BALANCE:.0f}):* Pos `${pos_size_usd}` | Max Risk `${risk_usd:.2f}` | {candle_label}"
-                        )
-
-            except Exception as e:
-                print(f"Error ({symbol}): {e}", flush=True)
-
-            time.sleep(2)
-
-        print(f"[{now_utc.strftime('%H:%M')} UTC] BTC & XRP M5 scan completed.", flush=True)
-        time.sleep(30)
-
-
+# ==========================================
+# 10. MAIN STARTUP
+# ==========================================
 if __name__ == "__main__":
+    print(f"Starting Delta Crypto M5 Sniper Bot | Mode: {DELTA_MODE} | URL: {DELTA_BASE_URL}", flush=True)
     threading.Thread(target=start_web_server, daemon=True).start()
-    threading.Thread(target=telegram_chat_listener, daemon=True).start()
-    run_bot()
+    threading.Thread(target=scanner_loop, daemon=True).start()
+    threading.Thread(target=trade_monitor_loop, daemon=True).start()
+    telegram_polling_loop()
+
 
 
 
