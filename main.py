@@ -40,10 +40,10 @@ SYMBOLS = ["BTCUSD", "XRPUSD"]
 SCAN_INTERVAL_SEC = 60          # Check for new closed M5 candle every 60s
 MONITOR_INTERVAL_SEC = 20       # Check 1:1 Breakeven & Kill-Switch every 20s
 
-# Runtime State (Control via Telegram)
+# Runtime State (Always-ON + Next-Day Auto-Resume)
 STATE = {
     "chat_id": ENV_CHAT_ID if ENV_CHAT_ID else None,
-    "auto_trade": False,        # Safe default: OFF until /auto_on
+    "auto_trade": True,         # Always ON even after Render restart
     "risk_pct": 1.5,            # Risk % per trade
     "leverage": 10,             # Default 10x leverage
     "rr_ratio": 2.0,            # 1:2 Risk-to-Reward TP
@@ -52,6 +52,7 @@ STATE = {
     "day_start_balance": None,
     "current_utc_day": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
     "kill_switch_hit": False,
+    "paused_by_kill_switch": False,  # True -> auto-resumes next UTC day (5:30 AM IST)
     "last_candle_ts": {},       # Prevent duplicate signals on same M5 candle
     "active_trades": {},        # symbol -> {entry, sl, tp, side, size, product_id, tick_size, be_moved}
 }
@@ -341,7 +342,35 @@ delta = DeltaClient()
 
 
 # ==========================================
-# 6. TECHNICAL INDICATORS & M5 SNIPER LOGIC
+# 6. DAILY RESET & NEXT-DAY AUTO-RESUME
+# ==========================================
+def check_daily_reset_and_resume():
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if STATE["current_utc_day"] == today:
+        return
+
+    _, total_bal, _ = delta.get_wallet_balances()
+    with STATE_LOCK:
+        STATE["current_utc_day"] = today
+        STATE["day_start_balance"] = total_bal if (total_bal is not None and total_bal > 0) else None
+        was_paused = STATE["paused_by_kill_switch"]
+        STATE["kill_switch_hit"] = False
+        STATE["paused_by_kill_switch"] = False
+        if was_paused:
+            STATE["auto_trade"] = True
+
+    print(f"[{today}] New UTC day detected. Kill-Switch reset. Auto-resumed: {was_paused}", flush=True)
+    if was_paused:
+        bal_txt = f"${total_bal:,.2f}" if total_bal is not None else "Updated"
+        send_telegram(
+            f"<b>NAYA DIN SHURU (AUTO-RESUME)!</b>\n"
+            f"Kill-Switch reset ho gaya hai aur <b>Auto-Trade wapas ON</b> kar diya gaya hai.\n"
+            f"Naya Starting Balance: <b>{bal_txt}</b> | Risk: {STATE['risk_pct']}% | Leverage: {STATE['leverage']}x"
+        )
+
+
+# ==========================================
+# 7. TECHNICAL INDICATORS & M5 SNIPER LOGIC
 # ==========================================
 def round_to_tick(price, tick_size):
     tick = Decimal(str(tick_size))
@@ -465,14 +494,16 @@ def analyze_m5_sniper(symbol, candles):
 
 
 # ==========================================
-# 7. AUTO-EXECUTION & RISK SIZING ENGINE
+# 8. AUTO-EXECUTION & RISK SIZING ENGINE
 # ==========================================
 def execute_sniper_trade(signal):
+    check_daily_reset_and_resume()
+
     symbol = signal["symbol"]
     side = signal["side"]
 
     if STATE["kill_switch_hit"]:
-        return "Kill-Switch active hai — aaj koi nayi trade nahi lagegi."
+        return "Kill-Switch active hai — kal 5:30 AM IST par khud resume hoga."
 
     positions, err = delta.get_open_positions()
     if err:
@@ -497,13 +528,9 @@ def execute_sniper_trade(signal):
     if total_bal is None or total_bal <= 0:
         return f"Balance fetch fail ya zero hai: {asset}"
 
-    # Track daily start TOTAL balance for Kill-Switch
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     with STATE_LOCK:
-        if STATE["current_utc_day"] != today or STATE["day_start_balance"] is None:
-            STATE["current_utc_day"] = today
+        if STATE["day_start_balance"] is None:
             STATE["day_start_balance"] = total_bal
-            STATE["kill_switch_hit"] = False
 
     ticker = delta.get_ticker(symbol)
     live_price = float(ticker["mark_price"]) if ticker and ticker.get("mark_price") else signal["entry"]
@@ -553,9 +580,10 @@ def execute_sniper_trade(signal):
 
 
 # ==========================================
-# 8. BACKGROUND LOOPS (SCANNER + BREAKEVEN)
+# 9. BACKGROUND LOOPS (SCANNER + BREAKEVEN)
 # ==========================================
 def run_scan(manual=False):
+    check_daily_reset_and_resume()
     found_any = False
     for symbol in SYMBOLS:
         candles = delta.get_candles(symbol, resolution="5m", limit=100)
@@ -579,9 +607,12 @@ def run_scan(manual=False):
         )
         ai_note = ask_gemini(ai_prompt)
 
-        exec_msg = "Auto-Trade OFF hai (Sirf Signal). Chalu karne ke liye /auto_on bhejein."
         if STATE["auto_trade"]:
             exec_msg = execute_sniper_trade(sig)
+        elif STATE["paused_by_kill_switch"]:
+            exec_msg = "Daily Kill-Switch active hai (Sirf Signal). Kal 5:30 AM IST par khud ON hoga."
+        else:
+            exec_msg = "Auto-Trade OFF hai (Sirf Signal). Chalu karne ke liye /auto_on bhejein."
 
         direction = "LONG (BUY)" if sig["side"] == "buy" else "SHORT (SELL)"
         msg = (
@@ -611,9 +642,24 @@ def scanner_loop():
 
 
 def trade_monitor_loop():
+    idle_cycles = 0
     while True:
         try:
-            if STATE["auto_trade"] or STATE["active_trades"]:
+            # Always check UTC day rollover (0 API calls unless day changed)
+            check_daily_reset_and_resume()
+
+            has_tracked = bool(STATE["active_trades"])
+            if STATE["auto_trade"] or has_tracked:
+                # If no tracked trades, check every 60s instead of 20s to save proxy bandwidth
+                if not has_tracked:
+                    idle_cycles += 1
+                    if idle_cycles < 3:
+                        time.sleep(MONITOR_INTERVAL_SEC)
+                        continue
+                    idle_cycles = 0
+                else:
+                    idle_cycles = 0
+
                 positions, err = delta.get_open_positions()
                 if not err:
                     open_symbols = {p.get("product_symbol"): p for p in positions}
@@ -621,7 +667,6 @@ def trade_monitor_loop():
                     # 1. Check 1:1 Breakeven for tracked trades
                     for symbol, trade in list(STATE["active_trades"].items()):
                         if symbol not in open_symbols:
-                            # Trade closed (TP or SL hit)
                             STATE["active_trades"].pop(symbol, None)
                             send_telegram(f"<b>{symbol} Trade Closed</b> (TP ya SL hit ho gaya). Live status ke liye /balance check karein.")
                             continue
@@ -659,32 +704,33 @@ def trade_monitor_loop():
                                     print(f"BE move failed for {symbol}: {info}", flush=True)
 
                     # 2. Check Daily Max Loss Kill-Switch using TOTAL balance + Unrealized PnL
-                    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-                    _, total_bal, _ = delta.get_wallet_balances()
-                    if total_bal is not None and total_bal > 0:
-                        if STATE["current_utc_day"] != today or STATE["day_start_balance"] is None:
-                            STATE["current_utc_day"] = today
-                            STATE["day_start_balance"] = total_bal
-                            STATE["kill_switch_hit"] = False
-                        elif not STATE["kill_switch_hit"]:
-                            unrealized = sum(float(p.get("unrealized_pnl") or 0) for p in positions)
-                            equity = total_bal + unrealized
-                            drawdown_pct = ((STATE["day_start_balance"] - equity) / STATE["day_start_balance"]) * 100.0
-                            if drawdown_pct >= STATE["max_daily_loss_pct"]:
-                                STATE["kill_switch_hit"] = True
-                                STATE["auto_trade"] = False
-                                send_telegram(
-                                    f"<b>DAILY KILL-SWITCH TRIGGERED!</b>\n"
-                                    f"Aaj ka asli loss {drawdown_pct:.2f}% ho gaya hai (Limit: {STATE['max_daily_loss_pct']}%).\n"
-                                    f"Auto-Trade band kar diya gaya hai. Emergency close ke liye /closeall bhejein."
-                                )
+                    if not STATE["kill_switch_hit"] and (positions or STATE["day_start_balance"] is None or has_tracked):
+                        _, total_bal, _ = delta.get_wallet_balances()
+                        if total_bal is not None and total_bal > 0:
+                            if STATE["day_start_balance"] is None:
+                                STATE["day_start_balance"] = total_bal
+                            else:
+                                unrealized = sum(float(p.get("unrealized_pnl") or 0) for p in positions)
+                                equity = total_bal + unrealized
+                                drawdown_pct = ((STATE["day_start_balance"] - equity) / STATE["day_start_balance"]) * 100.0
+                                if drawdown_pct >= STATE["max_daily_loss_pct"]:
+                                    with STATE_LOCK:
+                                        STATE["kill_switch_hit"] = True
+                                        STATE["paused_by_kill_switch"] = True
+                                        STATE["auto_trade"] = False
+                                    send_telegram(
+                                        f"<b>DAILY KILL-SWITCH TRIGGERED!</b>\n"
+                                        f"Aaj ka asli loss {drawdown_pct:.2f}% ho gaya hai (Limit: {STATE['max_daily_loss_pct']}%).\n"
+                                        f"Aaj ke liye Auto-Trade pause kar diya gaya hai. Kal subah <b>5:30 AM IST</b> par bot khud wapas ON ho jayega.\n"
+                                        f"(Emergency close ke liye /closeall bhejein.)"
+                                    )
         except Exception as e:
             print(f"Monitor loop error: {e}", flush=True)
         time.sleep(MONITOR_INTERVAL_SEC)
 
 
 # ==========================================
-# 9. TELEGRAM COMMAND HANDLER
+# 10. TELEGRAM COMMAND HANDLER
 # ==========================================
 def handle_command(chat_id, text):
     # Lock owner chat_id on first interaction if not set in ENV
@@ -736,8 +782,15 @@ def handle_command(chat_id, text):
             )
 
     elif cmd == "/auto_on":
-        STATE["auto_trade"] = True
-        STATE["kill_switch_hit"] = False
+        # If overriding a Kill-Switch on the same day, refresh starting balance
+        if STATE["kill_switch_hit"]:
+            _, total_bal, _ = delta.get_wallet_balances()
+            if total_bal is not None and total_bal > 0:
+                STATE["day_start_balance"] = total_bal
+        with STATE_LOCK:
+            STATE["auto_trade"] = True
+            STATE["kill_switch_hit"] = False
+            STATE["paused_by_kill_switch"] = False
         send_telegram(
             f"<b>AUTO-TRADING CHALU!</b>\n"
             f"Mode: {DELTA_MODE.upper()} | Risk: {STATE['risk_pct']}% | Leverage: {STATE['leverage']}x\n"
@@ -746,11 +799,21 @@ def handle_command(chat_id, text):
         )
 
     elif cmd == "/auto_off":
-        STATE["auto_trade"] = False
-        send_telegram("<b>AUTO-TRADING BAND!</b>\nAb bot khud order nahi lagayega, sirf Telegram signals bhejega.", chat_id)
+        with STATE_LOCK:
+            STATE["auto_trade"] = False
+            STATE["paused_by_kill_switch"] = False
+        send_telegram(
+            "<b>AUTO-TRADING BAND!</b>\nAb bot khud order nahi lagayega (aur kal khud ON bhi nahi hoga). Dobara chalu karne ke liye /auto_on bhejein.",
+            chat_id,
+        )
 
     elif cmd == "/status":
-        status_txt = "ON" if STATE["auto_trade"] else "OFF"
+        if STATE["auto_trade"]:
+            status_txt = "ON (Always-ON Active)"
+        elif STATE["paused_by_kill_switch"]:
+            status_txt = "PAUSED (Kill-Switch - Kal 5:30 AM IST par khud ON hoga)"
+        else:
+            status_txt = "OFF (Manual)"
         send_telegram(
             f"<b>Bot Status</b>\n"
             f"Mode: <b>{DELTA_MODE.upper()}</b>\n"
@@ -809,8 +872,10 @@ def handle_command(chat_id, text):
 
     elif cmd == "/closeall":
         res = delta.close_all_positions()
-        STATE["active_trades"].clear()
-        STATE["auto_trade"] = False
+        with STATE_LOCK:
+            STATE["active_trades"].clear()
+            STATE["auto_trade"] = False
+            STATE["paused_by_kill_switch"] = False
         send_telegram(f"<b>EMERGENCY CLOSE TRIGGERED</b>\nAuto-Trade OFF kar diya gaya hai.\nResponse: <code>{str(res)[:250]}</code>", chat_id)
 
     elif cmd == "/ai" and len(parts) > 1:
@@ -845,11 +910,12 @@ def telegram_polling_loop():
 # 10. MAIN STARTUP
 # ==========================================
 if __name__ == "__main__":
-    print(f"Starting Delta Crypto M5 Sniper Bot | Mode: {DELTA_MODE} | URL: {DELTA_BASE_URL}", flush=True)
+    print(f"Starting Delta Crypto M5 Sniper Bot | Mode: {DELTA_MODE} | Auto-Trade: {STATE['auto_trade']} | URL: {DELTA_BASE_URL}", flush=True)
     threading.Thread(target=start_web_server, daemon=True).start()
     threading.Thread(target=scanner_loop, daemon=True).start()
     threading.Thread(target=trade_monitor_loop, daemon=True).start()
     telegram_polling_loop()
+
 
 
 
